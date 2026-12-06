@@ -309,7 +309,7 @@ final class CorporateMailService
         $ins = $this->db->prepare(
             "INSERT INTO crm_mail_mailboxes
              (public_id, organization_id, email_address, display_name, protocol_adapter, auth_config_encrypted, is_active, created_at, updated_at)
-             VALUES (:pub_id, :org_id, :email, :name, :adapter, :auth, 1, :now, :now)"
+             VALUES (:pub_id, :org_id, :email, :name, :adapter, :auth, 1, :now, :updated_at)"
         );
         $ins->execute([
             ':pub_id' => $pubId,
@@ -319,6 +319,7 @@ final class CorporateMailService
             ':adapter' => $adapter,
             ':auth' => $encrypted,
             ':now' => $now,
+            ':updated_at' => $now,
         ]);
 
         return $pubId;
