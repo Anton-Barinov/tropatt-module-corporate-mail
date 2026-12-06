@@ -1391,7 +1391,7 @@ final class CorporateMailService
     public function listMailboxes(int $organizationId): array
     {
         $now=gmdate('Y-m-d H:i:s');
-        $this->db->prepare("UPDATE crm_mail_mailboxes SET sync_status='error',last_error='Синхронизация прервана по тайм-ауту; повтор доступен.',sync_lock_token=NULL,sync_lock_until=NULL,updated_at=:now WHERE organization_id=:org AND sync_status='syncing' AND (sync_lock_until IS NULL OR sync_lock_until<:now)")->execute([':now'=>$now,':org'=>$organizationId]);
+        $this->db->prepare("UPDATE crm_mail_mailboxes SET sync_status='error',last_error='Синхронизация прервана по тайм-ауту; повтор доступен.',sync_lock_token=NULL,sync_lock_until=NULL,updated_at=:now WHERE organization_id=:org AND sync_status='syncing' AND (sync_lock_until IS NULL OR sync_lock_until<:now_lock)")->execute([':now'=>$now,':now_lock'=>$now,':org'=>$organizationId]);
         $stmt=$this->db->prepare("SELECT m.public_id,m.email_address,m.display_name,m.protocol_adapter,m.sync_status,m.last_error,m.last_synced_at,m.is_active,m.created_at,m.updated_at,(SELECT COUNT(*) FROM crm_mail_sync_failures f WHERE f.organization_id=m.organization_id AND f.mailbox_id=m.id AND f.uidvalidity=m.sync_uidvalidity) AS sync_failure_count FROM crm_mail_mailboxes m WHERE m.organization_id=:org ORDER BY m.id DESC");
         $stmt->execute([':org'=>$organizationId]); return $stmt->fetchAll(PDO::FETCH_ASSOC)?:[];
     }
