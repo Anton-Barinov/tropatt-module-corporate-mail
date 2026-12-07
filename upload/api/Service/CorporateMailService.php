@@ -847,7 +847,7 @@ final class CorporateMailService
         if (!in_array($protocol, $curlProtocols, true)) {
             throw new RuntimeException('This PHP cURL build does not include the required secure mail protocol.');
         }
-        if ($command !== null && preg_match('/^(?:NOOP|STATUS INBOX \(UIDVALIDITY UIDNEXT\)|UID SEARCH UID [1-9][0-9]{0,9}:[1-9][0-9]{0,9}|UID FETCH [1-9][0-9]{0,9} \(UID BODY\.PEEK\[HEADER\.FIELDS \(MESSAGE-ID SUBJECT FROM TO DATE IN-REPLY-TO\)\] BODY\.PEEK\[TEXT\]\))$/D', $command) !== 1) {
+        if ($command !== null && preg_match('/^(?:CAPABILITY|NOOP|STATUS INBOX \(UIDVALIDITY UIDNEXT\)|UID SEARCH UID [1-9][0-9]{0,9}:[1-9][0-9]{0,9}|UID FETCH [1-9][0-9]{0,9} \(UID BODY\.PEEK\[HEADER\.FIELDS \(MESSAGE-ID SUBJECT FROM TO DATE IN-REPLY-TO\)\] BODY\.PEEK\[TEXT\]\))$/D', $command) !== 1) {
             throw new RuntimeException('IMAP command is not allowed.');
         }
 
