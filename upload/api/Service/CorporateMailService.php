@@ -501,9 +501,11 @@ final class CorporateMailService
         $imapHost = (string)($config['imap']['host'] ?? ($config['imap_host'] ?? ''));
         $imapPort = (int)($config['imap']['port'] ?? ($config['imap_port'] ?? 993));
         $imapEnc = (string)($config['imap']['encryption'] ?? ($config['imap_encryption'] ?? 'ssl'));
+        $imapUser = (string)($config['imap']['username'] ?? ($config['imap_username'] ?? ($config['email'] ?? '')));
+        $imapPass = (string)($config['imap']['password'] ?? ($config['imap_password'] ?? ($config['pass'] ?? '')));
 
         if ($imapHost !== '') {
-            $imapRes = $this->probeSocket($imapHost, $imapPort, $imapEnc, 'imap');
+            $imapRes = $this->probeSocket($imapHost, $imapPort, $imapEnc, 'imap', $imapUser, $imapPass);
             $details['imap'] = $imapRes;
             if (!$imapRes['ok']) {
                 $overallOk = false;
@@ -529,7 +531,7 @@ final class CorporateMailService
     }
 
     /** @return array{ok: bool, host: string, port: int, error?: string, banner?: string} */
-    private function probeSocket(string $host, int $port, string $encryption, string $protocol): array
+    private function probeSocket(string $host, int $port, string $encryption, string $protocol, string $username = '', string $password = ''): array
     {
         $mode = strtolower(trim($encryption));
         if (!self::isSupportedMailTransport($port, $mode, $protocol) || preg_match('/[\x00-\x20\x7f\/\\@?#]/', $host)) {
@@ -541,7 +543,7 @@ final class CorporateMailService
 
         $deadline = hrtime(true) / 1e9 + 5.0;
         try {
-            $this->performMailCurl($host, $port, $mode, $protocol, '', '', $protocol === 'imap' ? 'CAPABILITY' : 'NOOP', null, 16384, $deadline, true);
+            $this->performMailCurl($host, $port, $mode, $protocol, $username, $password, $protocol === 'imap' ? 'CAPABILITY' : 'NOOP', null, 16384, $deadline, true);
             return ['ok' => true, 'host' => $host, 'port' => $port, 'banner' => 'TLS-канал установлен; сертификат сервера проверен.'];
         } catch (Throwable $e) {
             return ['ok' => false, 'host' => $host, 'port' => $port, 'error' => $e->getMessage()];
