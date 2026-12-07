@@ -601,8 +601,8 @@ final class CorporateMailService
         $mailbox=$stmt->fetch(PDO::FETCH_ASSOC);
         if (!$mailbox) return ['ok'=>false,'public_id'=>$publicId,'synced_at'=>null,'imported_count'=>0,'failed_count'=>0,'has_more'=>false,'message'=>'Почтовый ящик не найден или отключён.'];
         $token=bin2hex(random_bytes(24)); $now=gmdate('Y-m-d H:i:s');
-        $claim=$this->db->prepare("UPDATE crm_mail_mailboxes SET sync_status='syncing',sync_lock_token=:token,sync_lock_until=:until,last_error=NULL,updated_at=:now WHERE id=:id AND organization_id=:org AND is_active=1 AND (sync_lock_token IS NULL OR sync_lock_until IS NULL OR sync_lock_until<:now)");
-        $claim->execute([':token'=>$token, ':until'=>gmdate('Y-m-d H:i:s',time()+self::SYNC_LEASE_SECONDS), ':now'=>$now, ':id'=>(int)$mailbox['id'], ':org'=>$organizationId]);
+        $claim=$this->db->prepare("UPDATE crm_mail_mailboxes SET sync_status='syncing',sync_lock_token=:token,sync_lock_until=:until,last_error=NULL,updated_at=:now WHERE id=:id AND organization_id=:org AND is_active=1 AND (sync_lock_token IS NULL OR sync_lock_until IS NULL OR sync_lock_until<:now_lock)");
+        $claim->execute([':token'=>$token, ':until'=>gmdate('Y-m-d H:i:s',time()+self::SYNC_LEASE_SECONDS), ':now'=>$now, ':now_lock'=>$now, ':id'=>(int)$mailbox['id'], ':org'=>$organizationId]);
         if ($claim->rowCount()!==1) return ['ok'=>false,'public_id'=>$publicId,'synced_at'=>null,'imported_count'=>0,'failed_count'=>0,'has_more'=>true,'message'=>'Синхронизация уже выполняется. Повторите позже.'];
         try {
             $config=$this->decryptConfig((string)$mailbox['auth_config_encrypted']);
@@ -633,8 +633,8 @@ final class CorporateMailService
             }
             $pendingStmt=$this->db->prepare('SELECT COUNT(*) FROM crm_mail_sync_failures WHERE organization_id=:org AND mailbox_id=:mid AND uidvalidity=:validity'); $pendingStmt->execute([':org'=>$organizationId,':mid'=>(int)$mailbox['id'],':validity'=>$validity]); $pendingCount=(int)$pendingStmt->fetchColumn();
             $now=gmdate('Y-m-d H:i:s');
-            $update=$this->db->prepare("UPDATE crm_mail_mailboxes SET sync_cursor_uid=:cursor,sync_uidvalidity=:validity,last_synced_at=:now,sync_status=:status,last_error=:error,sync_lock_token=NULL,sync_lock_until=NULL,updated_at=:now WHERE id=:id AND organization_id=:org AND sync_lock_token=:token AND sync_lock_until>=:lease_now");
-            $update->execute([':cursor'=>$maxUid,':validity'=>$validity,':now'=>$now,':lease_now'=>$now,':status'=>$pendingCount?'error':'synced',':error'=>$pendingCount?"{$pendingCount} писем требуют повтора.":null,':id'=>(int)$mailbox['id'],':org'=>$organizationId,':token'=>$token]);
+            $update=$this->db->prepare("UPDATE crm_mail_mailboxes SET sync_cursor_uid=:cursor,sync_uidvalidity=:validity,last_synced_at=:now,sync_status=:status,last_error=:error,sync_lock_token=NULL,sync_lock_until=NULL,updated_at=:now_upd WHERE id=:id AND organization_id=:org AND sync_lock_token=:token AND sync_lock_until>=:lease_now");
+            $update->execute([':cursor'=>$maxUid,':validity'=>$validity,':now'=>$now,':now_upd'=>$now,':lease_now'=>$now,':status'=>$pendingCount?'error':'synced',':error'=>$pendingCount?"{$pendingCount} писем требуют повтора.":null,':id'=>(int)$mailbox['id'],':org'=>$organizationId,':token'=>$token]);
             if ($update->rowCount()!==1) throw new RuntimeException('IMAP lease expired; batch was not committed.');
             $this->db->commit();
             $more=!empty($batch['has_more']);
@@ -1186,9 +1186,9 @@ final class CorporateMailService
         $this->db->beginTransaction();
         try {
             try {
-                $insert = $this->db->prepare("INSERT INTO crm_mail_send_attempts (organization_id, mailbox_id, idempotency_hash, request_hash, status, message_public_id, message_id_header, created_at, updated_at) VALUES (:org, :mailbox, :key_hash, :request_hash, 'sending', :public_id, :message_id, :now, :now)");
+                $insert = $this->db->prepare("INSERT INTO crm_mail_send_attempts (organization_id, mailbox_id, idempotency_hash, request_hash, status, message_public_id, message_id_header, created_at, updated_at) VALUES (:org, :mailbox, :key_hash, :request_hash, 'sending', :public_id, :message_id, :now, :updated_at)");
                 $now = gmdate('Y-m-d H:i:s');
-                $insert->execute([':org' => $organizationId, ':mailbox' => $mailboxId, ':key_hash' => $keyHash, ':request_hash' => $requestHash, ':public_id' => $messagePublicId, ':message_id' => $messageId, ':now' => $now]);
+                $insert->execute([':org' => $organizationId, ':mailbox' => $mailboxId, ':key_hash' => $keyHash, ':request_hash' => $requestHash, ':public_id' => $messagePublicId, ':message_id' => $messageId, ':now' => $now, ':updated_at' => $now]);
                 $this->db->commit();
                 return ['replay' => 'new', 'message_public_id' => $messagePublicId];
             } catch (\PDOException $e) {
