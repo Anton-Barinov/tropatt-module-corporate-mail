@@ -872,7 +872,7 @@ final class CorporateMailService
                 ? ($mode === 'ssl' ? 'imaps' : 'imap')
                 : ($mode === 'ssl' ? 'smtps' : 'smtp');
             $urlHost = str_contains($host, ':') ? '[' . $host . ']' : $host;
-            $url = $scheme . '://' . $urlHost . ':' . $port . ($protocol === 'imap' ? '/INBOX' : '/');
+            $url = $scheme . '://' . $urlHost . ':' . $port . ($protocol === 'imap' && !$probe ? '/INBOX' : '/');
             $handle = curl_init($url);
             if ($handle === false) {
                 throw new RuntimeException('Could not initialize secure mail transport.');
@@ -953,8 +953,11 @@ final class CorporateMailService
             if ($ok !== false) {
                 return $responseBody;
             }
+            $curlErrNo = curl_errno($handle);
             $lastError = $probe
-                ? 'Mail server connection, STARTTLS or authentication check failed.'
+                ? ($curlErrNo === 67
+                    ? 'Ошибка авторизации: проверьте логин и пароль (или пароль приложения).'
+                    : 'Mail server connection, STARTTLS or authentication check failed.')
                 : ($protocol === 'imap' ? 'IMAP command failed or timed out.' : 'SMTP transfer failed.');
             if ($dataStarted) {
                 throw new RuntimeException('SMTP delivery is uncertain after DATA began; automatic retry is blocked.');
