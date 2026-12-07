@@ -264,6 +264,7 @@ final class CorporateMailApiController extends BaseController
         $input = $this->request()->allInput();
         try {
             $service = $this->getService();
+            $input = $service->resolveTestInput($this->getOrganizationId(), $input);
             $testRes = $service->testConnection($input);
             return $this->success('CONNECTION_TEST', $testRes['message'], $testRes);
         } catch (Throwable $e) {

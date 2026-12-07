@@ -200,6 +200,33 @@ final class CorporateMailService
      *
      * @return array<string, mixed>
      */
+    public function resolveTestInput(int $organizationId, array $input): array
+    {
+        $publicId = trim((string)($input['public_id'] ?? ''));
+        if ($publicId === '') {
+            return $input;
+        }
+        $sel = $this->db->prepare(
+            "SELECT auth_config_encrypted FROM crm_mail_mailboxes WHERE public_id = :pub_id AND organization_id = :org_id LIMIT 1"
+        );
+        $sel->execute([':pub_id' => $publicId, ':org_id' => $organizationId]);
+        $row = $sel->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return $input;
+        }
+        $prev = $this->decryptConfig((string)$row['auth_config_encrypted']);
+        if (isset($input['smtp_password']) && ($input['smtp_password'] === '••••••••' || $input['smtp_password'] === '')) {
+            $input['smtp_password'] = (string)($prev['smtp']['password'] ?? '');
+        }
+        if (isset($input['imap_password']) && ($input['imap_password'] === '••••••••' || $input['imap_password'] === '')) {
+            $input['imap_password'] = (string)($prev['imap']['password'] ?? '');
+        }
+        if (isset($input['pass']) && ($input['pass'] === '••••••••' || $input['pass'] === '')) {
+            $input['pass'] = (string)($prev['pass'] ?? '');
+        }
+        return $input;
+    }
+
     public function getStatus(int $organizationId): array
     {
         $mailboxes = $this->listMailboxes($organizationId);
