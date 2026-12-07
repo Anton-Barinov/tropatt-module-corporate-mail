@@ -541,7 +541,7 @@ final class CorporateMailService
 
         $deadline = hrtime(true) / 1e9 + 5.0;
         try {
-            $this->performMailCurl($host, $port, $mode, $protocol, '', '', 'NOOP', null, 16384, $deadline, true);
+            $this->performMailCurl($host, $port, $mode, $protocol, '', '', $protocol === 'imap' ? 'CAPABILITY' : 'NOOP', null, 16384, $deadline, true);
             return ['ok' => true, 'host' => $host, 'port' => $port, 'banner' => 'TLS-канал установлен; сертификат сервера проверен.'];
         } catch (Throwable $e) {
             return ['ok' => false, 'host' => $host, 'port' => $port, 'error' => $e->getMessage()];
