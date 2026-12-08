@@ -603,16 +603,23 @@
       feedback.innerHTML = '<div class="alert alert-info mb-0"><span class="spinner-border spinner-border-sm me-2"></span>Проверка соединения с серверами...</div>';
     }
 
+    const pubId = document.getElementById('cmailFieldPublicId').value.trim();
     const payload = {
+      public_id: pubId || undefined,
+      email: document.getElementById('cmailFieldEmail').value.trim(),
       imap: {
         host: document.getElementById('cmailFieldImapHost').value.trim(),
         port: parseInt(document.getElementById('cmailFieldImapPort').value, 10) || 993,
         encryption: document.getElementById('cmailFieldImapEnc').value,
+        username: document.getElementById('cmailFieldImapUser').value.trim(),
+        password: document.getElementById('cmailFieldImapPass').value,
       },
       smtp: {
         host: document.getElementById('cmailFieldSmtpHost').value.trim(),
         port: parseInt(document.getElementById('cmailFieldSmtpPort').value, 10) || 587,
         encryption: document.getElementById('cmailFieldSmtpEnc').value,
+        username: document.getElementById('cmailFieldSmtpUser').value.trim(),
+        password: document.getElementById('cmailFieldSmtpPass').value,
       }
     };
 

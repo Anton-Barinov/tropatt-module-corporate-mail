@@ -238,13 +238,11 @@ final class CorporateMailApiController extends BaseController
 
         try {
             $service = $this->getService();
-            $mailbox = $service->getMailbox($this->getOrganizationId(), $publicId);
-            if (!$mailbox) {
+            // Test connection using mailbox's decrypted stored config
+            $testRes = $service->testMailbox($this->getOrganizationId(), $publicId);
+            if ($testRes === null) {
                 return $this->error('NOT_FOUND', 'Mailbox not found', 404);
             }
-
-            // Test connection using mailbox's stored config
-            $testRes = $service->testConnection($mailbox['auth_config'] ?? []);
             return $this->success('CONNECTION_TEST', $testRes['message'], $testRes);
         } catch (Throwable $e) {
             return $this->error('TEST_ERROR', 'Ошибка проверки соединения: ' . $e->getMessage(), 500);

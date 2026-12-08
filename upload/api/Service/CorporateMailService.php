@@ -221,10 +221,35 @@ final class CorporateMailService
         if (isset($input['imap_password']) && ($input['imap_password'] === '••••••••' || $input['imap_password'] === '')) {
             $input['imap_password'] = (string)($prev['imap']['password'] ?? '');
         }
+        if (isset($input['smtp']) && is_array($input['smtp']) && array_key_exists('password', $input['smtp']) && ($input['smtp']['password'] === '••••••••' || $input['smtp']['password'] === '')) {
+            $input['smtp']['password'] = (string)($prev['smtp']['password'] ?? '');
+        }
+        if (isset($input['imap']) && is_array($input['imap']) && array_key_exists('password', $input['imap']) && ($input['imap']['password'] === '••••••••' || $input['imap']['password'] === '')) {
+            $input['imap']['password'] = (string)($prev['imap']['password'] ?? '');
+        }
         if (isset($input['pass']) && ($input['pass'] === '••••••••' || $input['pass'] === '')) {
             $input['pass'] = (string)($prev['pass'] ?? '');
         }
         return $input;
+    }
+
+    /**
+     * Test connection for a stored mailbox using its real decrypted credentials.
+     *
+     * @return array{ok: bool, message: string, details: array<string, mixed>}|null
+     */
+    public function testMailbox(int $organizationId, string $publicId): ?array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT auth_config_encrypted FROM crm_mail_mailboxes WHERE public_id = :pub_id AND organization_id = :org_id LIMIT 1"
+        );
+        $stmt->execute([':pub_id' => $publicId, ':org_id' => $organizationId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return null;
+        }
+        $authConfig = $this->decryptConfig((string)$row['auth_config_encrypted']);
+        return $this->testConnection($authConfig);
     }
 
     public function getStatus(int $organizationId): array
@@ -663,9 +688,9 @@ final class CorporateMailService
             $uids=array_slice($all,0,max(1,min(self::MAX_IMAP_MESSAGES_PER_BATCH,$limit))); $msgs=[]; $fails=[]; $max=$cursorUid; $bytes=0;
             foreach ($uids as $i=>$uid) {
                 try {
-                    $resp=$this->imapCommand($session['imap'],'UID FETCH '.$uid.' (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO DATE IN-REPLY-TO)] BODY.PEEK[TEXT])',self::MAX_IMAP_MESSAGE_BYTES,$deadline);
+                    $resp=$this->imapCommand($session['imap'],'UID FETCH '.$uid.' (UID BODY.PEEK[]<0.250000>)',self::MAX_IMAP_MESSAGE_BYTES,$deadline);
                     $bytes+=strlen($resp); if ($bytes>self::MAX_IMAP_BATCH_BYTES) throw new RuntimeException('IMAP batch exceeds size limit.');
-                    if (!preg_match('/\bUID\s+'.preg_quote((string)$uid,'/').'\b/i',$resp)) throw new RuntimeException('IMAP FETCH UID mismatch.');
+                    $this->assertFetchedUidMatches($resp, $uid);
                     $msgs[]=$this->parseImapMessage($resp,$uid,$mailboxEmail,(string)$imap['host'],$session['uidvalidity']); $max=$uid;
                 } catch (Throwable $e) {
                     $fails[]=['uid'=>$uid,'code'=>$this->imapFailureCode($e)]; $max=$uid;
@@ -711,6 +736,7 @@ final class CorporateMailService
     private function imapFailureCode(Throwable $e): string
     {
         $m=strtolower($e->getMessage());
+        if (str_contains($m,'authentication')||str_contains($m,'login')||str_contains($m,'авторизац')) return 'AUTH_FAILED';
         if (str_contains($m,'exceeds')||str_contains($m,'size limit')) return 'MESSAGE_TOO_LARGE';
         if (str_contains($m,'malformed')||str_contains($m,'mismatch')||str_contains($m,'truncated')) return 'MESSAGE_MALFORMED';
         if (str_contains($m,'timed out')||str_contains($m,'timeout')) return 'FETCH_TIMEOUT';
@@ -747,18 +773,20 @@ final class CorporateMailService
             return ['ok'=>true,'uid'=>$uid,'message'=>'Письмо обработано, проблема UID снята.'];
         } catch (Throwable $e) {
             if ($this->db->inTransaction()) $this->db->rollBack();
+            $failureCode = $this->imapFailureCode($e);
+            $safeReason = $this->safeProviderError($e->getMessage());
             try {
                 $this->db->beginTransaction();
                 $release = $this->db->prepare("UPDATE crm_mail_mailboxes SET sync_status='error',last_error='UID retry failed; retry remains available.',sync_lock_token=NULL,sync_lock_until=NULL,updated_at=:n WHERE id=:id AND organization_id=:org AND sync_lock_token=:t AND sync_lock_until>=:lease_now");
                 $release->execute([':n'=>gmdate('Y-m-d H:i:s'),':lease_now'=>gmdate('Y-m-d H:i:s'),':id'=>(int)$m['id'],':org'=>$org,':t'=>$token]);
                 if ($release->rowCount() === 1) {
-                    $this->recordImapFailure($org,(int)$m['id'],$validity,$uid,$this->imapFailureCode($e));
+                    $this->recordImapFailure($org,(int)$m['id'],$validity,$uid,$failureCode);
                     $this->db->commit();
                 } else {
                     $this->db->rollBack(); // newer/expired lease: preserve mailbox and ledger
                 }
             } catch (Throwable) { if ($this->db->inTransaction()) $this->db->rollBack(); }
-            return ['ok'=>false,'uid'=>$uid,'message'=>'Не удалось повторить UID; ошибка сохраняется только при действующей блокировке.'];
+            return ['ok'=>false,'uid'=>$uid,'error_code'=>$failureCode,'message'=>sprintf('Не удалось повторить UID %d (%s): %s', $uid, $failureCode, $safeReason)];
         }
     }
 
@@ -766,9 +794,24 @@ final class CorporateMailService
     {
         $deadline=hrtime(true)/1e9+20.0; $session=$this->openImapSession($imap,$deadline);
         if ($session['uidvalidity']!==$validity) throw new RuntimeException('UIDVALIDITY changed; run sync first.');
-        $resp=$this->imapCommand($session['imap'],'UID FETCH '.$uid.' (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO DATE IN-REPLY-TO)] BODY.PEEK[TEXT])',self::MAX_IMAP_MESSAGE_BYTES,$deadline);
-        if (!preg_match('/\bUID\s+'.preg_quote((string)$uid,'/').'\b/i',$resp)) throw new RuntimeException('IMAP UID mismatch.');
+        $resp=$this->imapCommand($session['imap'],'UID FETCH '.$uid.' (UID BODY.PEEK[]<0.250000>)',self::MAX_IMAP_MESSAGE_BYTES,$deadline);
+        $this->assertFetchedUidMatches($resp, $uid);
         return $this->parseImapMessage($resp,$uid,$email,(string)$imap['host'],$session['uidvalidity']);
+    }
+
+    private function assertFetchedUidMatches(string $resp, int $uid): void
+    {
+        $firstLine = strtok($resp, "\r\n") ?: '';
+        if (preg_match('/\bUID\s+(\d+)\b/i', $firstLine, $m)) {
+            if ((int)$m[1] !== $uid) {
+                throw new RuntimeException('IMAP FETCH UID mismatch.');
+            }
+            return;
+        }
+        if (preg_match('/^\*\s+\d+\s+FETCH\s*\(/i', $firstLine) && stripos($firstLine, 'BODY[') !== false) {
+            return;
+        }
+        throw new RuntimeException('IMAP FETCH UID mismatch.');
     }
 
     public static function isSafeHeaderValue(string $value): bool
@@ -849,7 +892,7 @@ final class CorporateMailService
         if (!in_array($protocol, $curlProtocols, true)) {
             throw new RuntimeException('This PHP cURL build does not include the required secure mail protocol.');
         }
-        if ($command !== null && preg_match('/^(?:CAPABILITY|NOOP|STATUS INBOX \(UIDVALIDITY UIDNEXT\)|UID SEARCH UID [1-9][0-9]{0,9}:[1-9][0-9]{0,9}|UID FETCH [1-9][0-9]{0,9} \(UID BODY\.PEEK\[HEADER\.FIELDS \(MESSAGE-ID SUBJECT FROM TO DATE IN-REPLY-TO\)\] BODY\.PEEK\[TEXT\]\))$/D', $command) !== 1) {
+        if ($command !== null && preg_match('/^(?:CAPABILITY|NOOP|STATUS INBOX \(UIDVALIDITY UIDNEXT\)|UID SEARCH UID [1-9][0-9]{0,9}:[1-9][0-9]{0,9}|UID FETCH [1-9][0-9]{0,9} \(UID BODY\.PEEK\[\]<0\.250000>\)|UID FETCH [1-9][0-9]{0,9} \(UID BODY\.PEEK\[HEADER\.FIELDS \(MESSAGE-ID SUBJECT FROM TO DATE IN-REPLY-TO\)\] BODY\.PEEK\[TEXT\]\))$/D', $command) !== 1) {
             throw new RuntimeException('IMAP command is not allowed.');
         }
 
@@ -944,6 +987,7 @@ final class CorporateMailService
             $responseBody = '';
             $responseTooLarge = false;
             $ok = curl_exec($handle);
+            $curlErrNo = curl_errno($handle);
             $curlError = curl_error($handle);
             curl_close($handle);
 
@@ -953,12 +997,16 @@ final class CorporateMailService
             if ($ok !== false) {
                 return $responseBody;
             }
-            $curlErrNo = curl_errno($handle);
+            $imapErr = match ($curlErrNo) {
+                67 => 'IMAP authentication failed.',
+                28 => 'IMAP command timed out.',
+                default => 'IMAP command failed (curl #' . $curlErrNo . ').',
+            };
             $lastError = $probe
                 ? ($curlErrNo === 67
                     ? 'Ошибка авторизации: проверьте логин и пароль (или пароль приложения).'
                     : 'Mail server connection, STARTTLS or authentication check failed.')
-                : ($protocol === 'imap' ? 'IMAP command failed or timed out.' : 'SMTP transfer failed.');
+                : ($protocol === 'imap' ? $imapErr : 'SMTP transfer failed.');
             if ($dataStarted) {
                 throw new RuntimeException('SMTP delivery is uncertain after DATA began; automatic retry is blocked.');
             }
@@ -988,34 +1036,68 @@ final class CorporateMailService
     private function parseImapMessage(string $response, int $uid, string $mailboxEmail, string $host, int $uidValidity = 1): array
     {
         $header = '';
-        if (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]\s*\{\d+\}\r?\n(.*?)(?:\r?\n)BODY\[TEXT\]/is', $response, $match)) {
-            $header = trim($match[1]);
-        }
         $body = '';
-        if (preg_match('/BODY\[TEXT\]\s*\{\d+\}\r?\n(.*?)(?:\r?\n)?(?:\*\s+\d+\s+FETCH|A\d{3}\s+OK)/is', $response, $match)) {
-            $body = trim($match[1]);
+
+        if (preg_match('/BODY\[\](?:<\d+>)?\s*\{\d+\}\r?\n(.*)\z/is', $response, $match)) {
+            $rawMessage = $match[1];
+            $rawMessage = preg_replace('/\)\r?\n(?:A\d{3}\s+OK[^\r\n]*\r?\n?)?\z/i', '', $rawMessage) ?? $rawMessage;
+            $parts = preg_split('/\r?\n\r?\n/', $rawMessage, 2);
+            $header = trim((string)($parts[0] ?? ''));
+            $body = (string)($parts[1] ?? '');
+        } else {
+            if (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]\s*\{\d+\}\r?\n(.*?)(?:\r?\n\s*|\s+)BODY\[TEXT\]/is', $response, $match)) {
+                $header = trim($match[1]);
+            } elseif (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]\s*\{\d+\}\r?\n(.*)\z/is', $response, $match)) {
+                $header = trim($match[1]);
+            }
+            if (preg_match('/BODY\[TEXT\]\s*\{\d+\}\r?\n(.*?)(?:\r?\n)?(?:\)\r?\n|\*\s+\d+\s+FETCH|A\d{3}\s+OK|\z)/is', $response, $match)) {
+                $body = trim($match[1]);
+            }
         }
+
         if ($header === '') {
             throw new RuntimeException('IMAP FETCH response is malformed; the UID will be retried.');
         }
+
+        $unfolded = preg_replace('/\r?\n[ \t]+/', ' ', $header) ?? $header;
         $fields = [];
-        foreach (preg_split('/\r?\n(?![ \t])/', $header) as $line) {
-            if (preg_match('/^([A-Za-z-]+):\s*(.*)$/', $line, $field)) {
-                $fields[strtolower($field[1])] = trim($field[2]);
+        foreach (preg_split('/\r?\n/', $unfolded) ?: [] as $line) {
+            if (preg_match('/^([A-Za-z0-9-]+):\s*(.*)$/', $line, $field)) {
+                $key = strtolower($field[1]);
+                if (!isset($fields[$key])) {
+                    $fields[$key] = trim($field[2]);
+                }
             }
         }
+
+        $body = $this->extractReadableBody(
+            $body,
+            (string)($fields['content-type'] ?? ''),
+            (string)($fields['content-transfer-encoding'] ?? '')
+        );
+
         $messageId = trim((string)($fields['message-id'] ?? ''));
+        $messageId = preg_replace('/[\x00-\x1F\x7F]/', '', $messageId) ?? '';
         if ($messageId === '') {
             $messageId = '<imap-' . $uid . '-' . $uidValidity . '-' . hash('sha256', $host . chr(0) . $mailboxEmail) . '@tropatt.local>';
         }
+        $inReplyTo = isset($fields['in-reply-to']) ? trim((string)$fields['in-reply-to']) : null;
+        if ($inReplyTo !== null) {
+            $inReplyTo = preg_replace('/[\x00-\x1F\x7F]/', '', $inReplyTo) ?? '';
+            $inReplyTo = $inReplyTo === '' ? null : substr($inReplyTo, 0, 255);
+        }
         $from = $this->parseMailAddress((string)($fields['from'] ?? ''));
         $to = $this->parseMailAddress((string)($fields['to'] ?? ''));
+        $senderName = $from['name'] !== null ? mb_strcut($this->decodeMailHeader($from['name']), 0, 128, 'UTF-8') : null;
+        if ($senderName === '') {
+            $senderName = null;
+        }
         return [
             'uid' => $uid,
             'message_id_header' => substr($messageId, 0, 255),
-            'in_reply_to' => $fields['in-reply-to'] ?? null,
+            'in_reply_to' => $inReplyTo,
             'sender_email' => $from['email'],
-            'sender_name' => $from['name'],
+            'sender_name' => $senderName,
             'recipient_email' => $to['email'] ?: $mailboxEmail,
             'subject' => $this->decodeMailHeader((string)($fields['subject'] ?? '(No subject)')),
             'body_text' => substr($body, 0, 1000000),
@@ -1024,14 +1106,108 @@ final class CorporateMailService
         ];
     }
 
+    private function extractReadableBody(string $rawBody, string $contentType, string $transferEncoding): string
+    {
+        if ($rawBody === '') {
+            return '';
+        }
+        $ctLower = strtolower($contentType);
+        if (str_contains($ctLower, 'multipart/') && preg_match('/boundary\s*=\s*"?([^";\r\n]+)"?/i', $contentType, $bm)) {
+            $boundary = trim($bm[1]);
+            if ($boundary !== '') {
+                $parts = explode('--' . $boundary, $rawBody);
+                $plainFallback = null;
+                $htmlFallback = null;
+                foreach ($parts as $idx => $part) {
+                    if ($idx === 0) continue;
+                    $trimmedPart = ltrim($part, "\r\n");
+                    if (str_starts_with($trimmedPart, '--')) break;
+                    $split = preg_split('/\r?\n\r?\n/', $trimmedPart, 2);
+                    if (count($split) < 2) continue;
+                    $pHeaders = preg_replace('/\r?\n[ \t]+/', ' ', $split[0]) ?? $split[0];
+                    $pBody = rtrim($split[1], "\r\n");
+                    $pCt = '';
+                    $pEnc = '';
+                    foreach (preg_split('/\r?\n/', $pHeaders) ?: [] as $hLine) {
+                        if (preg_match('/^content-type:\s*(.*)$/i', $hLine, $m)) $pCt = trim($m[1]);
+                        if (preg_match('/^content-transfer-encoding:\s*(.*)$/i', $hLine, $m)) $pEnc = trim($m[1]);
+                    }
+                    $pCtLower = strtolower($pCt);
+                    if (str_contains($pCtLower, 'multipart/')) {
+                        $nested = $this->extractReadableBody($pBody, $pCt, $pEnc);
+                        if ($nested !== '' && $plainFallback === null) $plainFallback = $nested;
+                        continue;
+                    }
+                    if ($pCtLower === '' || str_contains($pCtLower, 'text/plain')) {
+                        $plainFallback = $this->decodeBodyPart($pBody, $pCt, $pEnc);
+                        break;
+                    }
+                    if ($htmlFallback === null && str_contains($pCtLower, 'text/html')) {
+                        $decodedHtml = $this->decodeBodyPart($pBody, $pCt, $pEnc);
+                        $decodedHtml = preg_replace('/<(?:br|\/p|\/div|\/tr|\/li)\b[^>]*>/i', "\n", $decodedHtml) ?? $decodedHtml;
+                        $decodedHtml = preg_replace('/<(style|script)\b[^>]*>.*?<\/\1>/is', '', $decodedHtml) ?? $decodedHtml;
+                        $htmlFallback = trim(html_entity_decode(strip_tags($decodedHtml), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+                    }
+                }
+                if ($plainFallback !== null) return trim($plainFallback);
+                if ($htmlFallback !== null) return trim($htmlFallback);
+            }
+        }
+        $decoded = $this->decodeBodyPart($rawBody, $contentType, $transferEncoding);
+        if (str_contains($ctLower, 'text/html')) {
+            $decoded = preg_replace('/<(?:br|\/p|\/div|\/tr|\/li)\b[^>]*>/i', "\n", $decoded) ?? $decoded;
+            $decoded = preg_replace('/<(style|script)\b[^>]*>.*?<\/\1>/is', '', $decoded) ?? $decoded;
+            $decoded = html_entity_decode(strip_tags($decoded), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        }
+        return trim($decoded);
+    }
+
+    private function decodeBodyPart(string $body, string $contentType, string $transferEncoding): string
+    {
+        $enc = strtolower(trim($transferEncoding));
+        if ($enc === 'base64') {
+            $cleaned = preg_replace('/\s+/', '', $body) ?? $body;
+            $dec = base64_decode($cleaned, true);
+            if ($dec !== false) $body = $dec;
+        } elseif ($enc === 'quoted-printable') {
+            $body = quoted_printable_decode($body);
+        }
+        if (preg_match('/charset\s*=\s*"?([^";\r\n]+)"?/i', $contentType, $cm)) {
+            $charset = strtoupper(trim($cm[1]));
+            if ($charset !== '' && $charset !== 'UTF-8' && $charset !== 'US-ASCII' && $charset !== 'ASCII') {
+                if (function_exists('mb_convert_encoding')) {
+                    $conv = @mb_convert_encoding($body, 'UTF-8', $charset);
+                    if (is_string($conv) && $conv !== '') $body = $conv;
+                } elseif (function_exists('iconv')) {
+                    $conv = @iconv($charset, 'UTF-8//IGNORE', $body);
+                    if (is_string($conv) && $conv !== '') $body = $conv;
+                }
+            }
+        }
+        return $body;
+    }
+
     /** @return array{email: string, name: ?string} */
     private function parseMailAddress(string $value): array
     {
         $value = trim($value);
-        if (preg_match('/^(.*?)\s*<([^>]+)>$/', $value, $match)) {
-            return ['email' => trim($match[2]), 'name' => trim($match[1], " \t\"'") ?: null];
+        if ($value === '') {
+            return ['email' => '', 'name' => null];
         }
-        return ['email' => trim($value, " <>\t"), 'name' => null];
+        // Take the first address if multiple comma-separated recipients are present.
+        if (preg_match('/([^,]*?)<([^>\s]+@[^>\s]+)>/', $value, $match)) {
+            $email = trim($match[2]);
+            if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                return ['email' => $email, 'name' => trim($match[1], " \t\"'") ?: null];
+            }
+        }
+        if (preg_match('/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i', $value, $match)) {
+            $email = trim($match[0]);
+            if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                return ['email' => $email, 'name' => null];
+            }
+        }
+        return ['email' => '', 'name' => null];
     }
 
     private function decodeMailHeader(string $value): string
