@@ -1560,13 +1560,25 @@ final class CorporateMailService
     public function ingestMessage(int $organizationId, string $mailboxPublicId, array $msg): array
     {
         $stmt = $this->db->prepare(
-            "SELECT id FROM crm_mail_mailboxes WHERE public_id = :pub_id AND organization_id = :org_id AND is_active = 1 LIMIT 1"
+            "SELECT id, auth_config_encrypted FROM crm_mail_mailboxes WHERE public_id = :pub_id AND organization_id = :org_id AND is_active = 1 LIMIT 1"
         );
         $stmt->execute([':pub_id' => $mailboxPublicId, ':org_id' => $organizationId]);
-        $mbxId = $stmt->fetchColumn();
+        $mbxRow = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        if (!$mbxId) {
+        if (!$mbxRow) {
             throw new RuntimeException("Mailbox not found or inactive.");
+        }
+        $mbxId = (int)$mbxRow['id'];
+        $autoCreateIntake = true;
+        try {
+            $mbxCfg = $this->decryptConfig((string)($mbxRow['auth_config_encrypted'] ?? ''));
+            if (isset($mbxCfg['sync']) && is_array($mbxCfg['sync']) && array_key_exists('auto_create_intake', $mbxCfg['sync'])) {
+                $autoCreateIntake = (bool)$mbxCfg['sync']['auto_create_intake'];
+            } elseif (array_key_exists('auto_create_intake', $mbxCfg)) {
+                $autoCreateIntake = (bool)$mbxCfg['auto_create_intake'];
+            }
+        } catch (Throwable) {
+            $autoCreateIntake = true;
         }
 
         $headerId = trim((string)($msg['message_id_header'] ?? ''));
@@ -1601,7 +1613,7 @@ final class CorporateMailService
         $existingMessage = $dup->fetch(PDO::FETCH_ASSOC);
         if (is_array($existingMessage)) {
             $intakePublicId = trim((string)($existingMessage['intake_public_id'] ?? ''));
-            if ($intakePublicId === '' && (string)($existingMessage['direction'] ?? '') === 'inbound') {
+            if ($autoCreateIntake && $intakePublicId === '' && (string)($existingMessage['direction'] ?? '') === 'inbound') {
                 $intakePublicId = $this->createIntakeItem(
                     $organizationId,
                     $headerId,
@@ -1661,7 +1673,7 @@ final class CorporateMailService
             ':now' => $now,
         ]);
 
-        if ($direction === 'inbound') {
+        if ($autoCreateIntake && $direction === 'inbound') {
             $intakePublicId = $this->createIntakeItem($organizationId, $headerId, $subject, $senderEmail, $body);
             if ($intakePublicId !== null) {
                 $this->db->prepare(

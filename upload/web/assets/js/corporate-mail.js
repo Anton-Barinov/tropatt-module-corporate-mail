@@ -440,6 +440,8 @@
     document.getElementById('cmailFieldSmtpEnc').value = 'tls';
     document.getElementById('cmailFieldSmtpUser').value = '';
     document.getElementById('cmailFieldSmtpPass').value = '';
+    const elAutoIntake = document.getElementById('cmailFieldAutoIntake');
+    if (elAutoIntake) elAutoIntake.checked = true;
 
     const feedback = document.getElementById('cmailModalFeedback');
     if (feedback) { feedback.style.display = 'none'; feedback.innerHTML = ''; }
@@ -473,6 +475,11 @@
         document.getElementById('cmailFieldSmtpEnc').value = smtp.encryption || 'tls';
         document.getElementById('cmailFieldSmtpUser').value = smtp.username || '';
         document.getElementById('cmailFieldSmtpPass').value = (m.has_smtp_auth || m.has_smtp_password) ? '••••••••' : '';
+        const elAutoIntake = document.getElementById('cmailFieldAutoIntake');
+        if (elAutoIntake) {
+          const syncCfg = auth.sync || {};
+          elAutoIntake.checked = syncCfg.auto_create_intake !== undefined ? Boolean(syncCfg.auto_create_intake) : true;
+        }
 
         getModal()?.show();
       })
@@ -657,6 +664,9 @@
           username: document.getElementById('cmailFieldSmtpUser').value.trim(),
           password: document.getElementById('cmailFieldSmtpPass').value,
           from_address: document.getElementById('cmailFieldEmail').value.trim(),
+        },
+        sync: {
+          auto_create_intake: document.getElementById('cmailFieldAutoIntake') ? Boolean(document.getElementById('cmailFieldAutoIntake').checked) : true,
         }
       }
     };

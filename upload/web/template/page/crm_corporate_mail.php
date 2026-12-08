@@ -160,6 +160,12 @@ $title = htmlspecialchars($titleRaw, ENT_QUOTES, 'UTF-8');
                         </select>
                     </div>
 
+                    <div class="form-check form-switch mb-3">
+                        <input class="form-check-input" type="checkbox" id="cmailFieldAutoIntake" checked>
+                        <label class="form-check-label" for="cmailFieldAutoIntake">Автоматически создавать входящие обращения (Intake) из входящих писем</label>
+                        <div class="form-text">Если отключено, письма загружаются только в раздел «Корпоративная почта» и не создают входящие события CRM.</div>
+                    </div>
+
                     <hr class="my-3">
 
                     <!-- IMAP Configuration -->
