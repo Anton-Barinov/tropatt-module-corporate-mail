@@ -324,11 +324,14 @@
           list.innerHTML = '<p class="text-muted p-3 mb-0">В этом ящике пока нет писем. Выполните синхронизацию.</p>';
           return;
         }
-        list.innerHTML = threads.map((thread, idx) => `
-          <button type="button" class="cmail-thread-item${thread.thread_id === activeThread ? ' active' : ''}" data-thread-idx="${idx}" data-thread="${esc(thread.thread_id)}">
+        list.innerHTML = threads.map((thread, idx) => {
+          const tid = thread.thread_key || thread.thread_id || '';
+          return `
+          <button type="button" class="cmail-thread-item${tid === activeThread ? ' active' : ''}" data-thread-idx="${idx}" data-thread="${esc(tid)}">
             <span class="cmail-thread-subject">${esc(thread.subject || '(без темы)')}</span>
             <span class="cmail-thread-meta">${esc(thread.sender_name || thread.sender_email)} · ${esc(thread.sent_at)} · ${esc(thread.message_count)} пис.</span>
-          </button>`).join('');
+          </button>`;
+        }).join('');
       })
       .catch(error => { list.innerHTML = `<p class="text-danger p-3 mb-0">Не удалось загрузить переписки: ${esc(error.message)}</p>`; });
   };
@@ -342,7 +345,9 @@
     activeThread = threadId;
     document.querySelectorAll('#cmailThreadList .cmail-thread-item').forEach(btn => {
       const idx = Number(btn.getAttribute('data-thread-idx'));
-      const itemThreadId = Number.isInteger(idx) && loadedThreads[idx] ? loadedThreads[idx].thread_id : btn.getAttribute('data-thread');
+      const itemThreadId = Number.isInteger(idx) && loadedThreads[idx]
+        ? (loadedThreads[idx].thread_key || loadedThreads[idx].thread_id || '')
+        : (btn.getAttribute('data-thread') || '');
       btn.classList.toggle('active', itemThreadId === activeThread);
     });
     const pendingSend = pendingSends.get(`${activeMailbox}:${activeThread}`) || null;
@@ -358,7 +363,7 @@
     if (elReplySend) elReplySend.disabled = !!activeSendKey;
     if (elReplyCheck) elReplyCheck.hidden = !activeSendKey;
     if (list) list.innerHTML = '<p class="text-muted p-3 mb-0">Загружаем письма…</p>';
-    apiRequest(`${MODULE_ROUTE}/mailboxes/${encodeURIComponent(activeMailbox)}/messages?thread_id=${encodeURIComponent(threadId)}&limit=100`)
+    apiRequest(`${MODULE_ROUTE}/mailboxes/${encodeURIComponent(activeMailbox)}/messages?thread_key=${encodeURIComponent(threadId)}&limit=100`)
       .then(data => {
         activeMessages = Array.isArray(data.items) ? data.items : [];
         if (!activeMessages.length) {
@@ -409,9 +414,8 @@
     const button = event.target.closest('.cmail-thread-item');
     if (!button) return;
     const idx = Number(button.getAttribute('data-thread-idx'));
-    const threadId = (Number.isInteger(idx) && loadedThreads[idx] && loadedThreads[idx].thread_id)
-      ? loadedThreads[idx].thread_id
-      : button.getAttribute('data-thread');
+    const row = Number.isInteger(idx) ? loadedThreads[idx] : null;
+    const threadId = (row && (row.thread_key || row.thread_id)) || button.getAttribute('data-thread') || '';
     openThread(threadId);
   });
 
@@ -456,13 +460,13 @@
         document.getElementById('cmailFieldImapPort').value = imap.port || 993;
         document.getElementById('cmailFieldImapEnc').value = imap.encryption || 'ssl';
         document.getElementById('cmailFieldImapUser').value = imap.username || '';
-        document.getElementById('cmailFieldImapPass').value = m.has_imap_password ? '••••••••' : '';
+        document.getElementById('cmailFieldImapPass').value = (m.has_imap_auth || m.has_imap_password) ? '••••••••' : '';
 
         document.getElementById('cmailFieldSmtpHost').value = smtp.host || '';
         document.getElementById('cmailFieldSmtpPort').value = smtp.port || 587;
         document.getElementById('cmailFieldSmtpEnc').value = smtp.encryption || 'tls';
         document.getElementById('cmailFieldSmtpUser').value = smtp.username || '';
-        document.getElementById('cmailFieldSmtpPass').value = m.has_smtp_password ? '••••••••' : '';
+        document.getElementById('cmailFieldSmtpPass').value = (m.has_smtp_auth || m.has_smtp_password) ? '••••••••' : '';
 
         getModal()?.show();
       })

@@ -418,6 +418,8 @@ final class CorporateMailService
         $row['auth_config'] = $maskedAuth;
         $row['has_smtp_password'] = $hasSmtpPass;
         $row['has_imap_password'] = $hasImapPass;
+        $row['has_smtp_auth'] = $hasSmtpPass;
+        $row['has_imap_auth'] = $hasImapPass;
 
         return $row;
     }
@@ -1664,7 +1666,7 @@ final class CorporateMailService
         $mailboxId = $this->mailboxIdForWorkspace($organizationId, $mailboxPublicId);
         $limit = max(1, min(100, $limit));
         $stmt = $this->db->prepare(
-            'SELECT m.thread_id,m.subject,m.sender_email,m.sender_name,m.recipient_email,m.sent_at,m.direction,
+            'SELECT m.thread_id,m.thread_id AS thread_key,m.subject,m.sender_email,m.sender_name,m.recipient_email,m.sent_at,m.direction,
                     (SELECT COUNT(*) FROM crm_mail_messages c WHERE c.organization_id=:org_count AND c.mailbox_id=:mailbox_count AND c.thread_id=m.thread_id) AS message_count
              FROM crm_mail_messages m
              WHERE m.organization_id=:org_row AND m.mailbox_id=:mailbox_row
@@ -1694,7 +1696,7 @@ final class CorporateMailService
         $mailboxId = $this->mailboxIdForWorkspace($organizationId, $mailboxPublicId);
         $limit = max(1, min(100, $limit));
         $stmt = $this->db->prepare(
-            'SELECT public_id,thread_id,message_id_header,in_reply_to,sender_email,sender_name,recipient_email,subject,
+            'SELECT public_id,thread_id,thread_id AS thread_key,message_id_header,in_reply_to,sender_email,sender_name,recipient_email,subject,
                     SUBSTR(body_text,1,12000) AS body_text,direction,sent_at
              FROM crm_mail_messages
              WHERE organization_id=:org AND mailbox_id=:mailbox AND thread_id=:thread

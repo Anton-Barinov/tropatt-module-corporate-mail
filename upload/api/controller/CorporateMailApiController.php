@@ -84,7 +84,7 @@ final class CorporateMailApiController extends BaseController
     public function listMessages(array $params = []): JsonResponse
     {
         if (!$this->user()) return $this->error('UNAUTHORIZED', 'Unauthorized', 401);
-        $threadId = $this->request()->input('thread_id', '');
+        $threadId = $this->request()->input('thread_key', $this->request()->input('thread_id', ''));
         if (!is_string($threadId) || trim($threadId) === '' || strlen($threadId) > 128) {
             return $this->error('VALIDATION_ERROR', 'A valid conversation id is required', 422);
         }
