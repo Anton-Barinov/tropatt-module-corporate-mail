@@ -510,9 +510,11 @@ final class CorporateMailService
         $smtpHost = (string)($config['smtp']['host'] ?? ($config['smtp_host'] ?? ($config['host'] ?? '')));
         $smtpPort = (int)($config['smtp']['port'] ?? ($config['smtp_port'] ?? 587));
         $smtpEnc = (string)($config['smtp']['encryption'] ?? ($config['smtp_encryption'] ?? 'tls'));
+        $smtpUser = (string)($config['smtp']['username'] ?? ($config['smtp_username'] ?? ''));
+        $smtpPass = (string)($config['smtp']['password'] ?? ($config['smtp_password'] ?? ($config['pass'] ?? '')));
 
         if ($smtpHost !== '') {
-            $smtpRes = $this->probeSocket($smtpHost, $smtpPort, $smtpEnc, 'smtp');
+            $smtpRes = $this->probeSocket($smtpHost, $smtpPort, $smtpEnc, 'smtp', $smtpUser, $smtpPass);
             $details['smtp'] = $smtpRes;
             if (!$smtpRes['ok']) {
                 $overallOk = false;
@@ -1096,10 +1098,15 @@ final class CorporateMailService
         }
         $from = $this->parseMailAddress((string)($fields['from'] ?? ''));
         $to = $this->parseMailAddress((string)($fields['to'] ?? ''));
-        $senderName = $from['name'] !== null ? mb_strcut($this->decodeMailHeader($from['name']), 0, 128, 'UTF-8') : null;
+        $senderName = $from['name'] !== null ? mb_strcut($this->sanitizeUtf8($this->decodeMailHeader($from['name'])), 0, 128, 'UTF-8') : null;
         if ($senderName === '') {
             $senderName = null;
         }
+        $decodedSubject = trim($this->sanitizeUtf8($this->decodeMailHeader((string)($fields['subject'] ?? ''))));
+        if ($decodedSubject === '') {
+            $decodedSubject = '(No subject)';
+        }
+        $cleanBody = mb_strcut($this->sanitizeUtf8($body), 0, 1000000, 'UTF-8');
         return [
             'uid' => $uid,
             'message_id_header' => substr($messageId, 0, 255),
@@ -1107,8 +1114,8 @@ final class CorporateMailService
             'sender_email' => $from['email'],
             'sender_name' => $senderName,
             'recipient_email' => $to['email'] ?: $mailboxEmail,
-            'subject' => $this->decodeMailHeader((string)($fields['subject'] ?? '(No subject)')),
-            'body_text' => substr($body, 0, 1000000),
+            'subject' => mb_strcut($decodedSubject, 0, 500, 'UTF-8'),
+            'body_text' => $cleanBody,
             'sent_at' => $this->parseMailDate((string)($fields['date'] ?? '')),
             'direction' => 'inbound',
         ];
@@ -1175,7 +1182,11 @@ final class CorporateMailService
         $enc = strtolower(trim($transferEncoding));
         if ($enc === 'base64') {
             $cleaned = preg_replace('/\s+/', '', $body) ?? $body;
-            $dec = base64_decode($cleaned, true);
+            $rem = strlen($cleaned) % 4;
+            if ($rem > 0) {
+                $cleaned = substr($cleaned, 0, -$rem);
+            }
+            $dec = $cleaned !== '' ? base64_decode($cleaned, true) : '';
             if ($dec !== false) $body = $dec;
         } elseif ($enc === 'quoted-printable') {
             $body = quoted_printable_decode($body);
@@ -1192,7 +1203,31 @@ final class CorporateMailService
                 }
             }
         }
-        return $body;
+        return $this->sanitizeUtf8($body);
+    }
+
+    private function sanitizeUtf8(string $value): string
+    {
+        $value = str_replace("\0", '', $value);
+        if ($value === '') {
+            return '';
+        }
+        if (function_exists('mb_check_encoding') && mb_check_encoding($value, 'UTF-8')) {
+            return $value;
+        }
+        if (function_exists('mb_convert_encoding')) {
+            $conv = @mb_convert_encoding($value, 'UTF-8', 'UTF-8, Windows-1251, KOI8-R, ISO-8859-1');
+            if (is_string($conv) && $conv !== '') {
+                return $conv;
+            }
+        }
+        if (function_exists('iconv')) {
+            $conv = @iconv('UTF-8', 'UTF-8//IGNORE', $value);
+            if (is_string($conv)) {
+                return $conv;
+            }
+        }
+        return preg_replace('/[^\x09\x0A\x0D\x20-\x7E]/', '', $value) ?? '';
     }
 
     /** @return array{email: string, name: ?string} */
@@ -1201,6 +1236,12 @@ final class CorporateMailService
         $value = trim($value);
         if ($value === '') {
             return ['email' => '', 'name' => null];
+        }
+        if (preg_match('/^\s*"([^"]+)"\s*<([^>\s]+@[^>\s]+)>/', $value, $match)) {
+            $email = trim($match[2]);
+            if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                return ['email' => $email, 'name' => trim($match[1]) ?: null];
+            }
         }
         // Take the first address if multiple comma-separated recipients are present.
         if (preg_match('/([^,]*?)<([^>\s]+@[^>\s]+)>/', $value, $match)) {
@@ -1220,13 +1261,13 @@ final class CorporateMailService
 
     private function decodeMailHeader(string $value): string
     {
-        if (function_exists('iconv_mime_decode')) {
+        if (str_contains($value, '=?') && function_exists('iconv_mime_decode')) {
             $decoded = @iconv_mime_decode($value, ICONV_MIME_DECODE_CONTINUE_ON_ERROR, 'UTF-8');
             if ($decoded !== false) {
-                return substr($decoded, 0, 500);
+                return mb_strcut($this->sanitizeUtf8($decoded), 0, 500, 'UTF-8');
             }
         }
-        return substr($value, 0, 500);
+        return mb_strcut($this->sanitizeUtf8($value), 0, 500, 'UTF-8');
     }
 
     private function parseMailDate(string $value): string
@@ -1351,7 +1392,7 @@ final class CorporateMailService
                     "INSERT INTO crm_mail_messages (public_id, organization_id, mailbox_id, message_id_header, thread_id, in_reply_to, sender_email, recipient_email, subject, body_text, direction, sent_at, created_at)
                      VALUES (:public_id, :organization_id, :mailbox_id, :message_id, :thread_id, :reply_to, :sender, :recipient, :subject, :body, 'outbound', :sent_at, :created_at)"
                 );
-                $insert->execute([':public_id' => $messagePublicId, ':organization_id' => $organizationId, ':mailbox_id' => $mailboxId, ':message_id' => $messageId, ':thread_id' => $threadId, ':reply_to' => $replyTo, ':sender' => $from, ':recipient' => implode(', ', $recipients), ':subject' => $subject, ':body' => $body, ':sent_at' => $now, ':created_at' => $now]);
+                $insert->execute([':public_id' => $messagePublicId, ':organization_id' => $organizationId, ':mailbox_id' => $mailboxId, ':message_id' => $messageId, ':thread_id' => $threadId, ':reply_to' => $replyTo, ':sender' => $from, ':recipient' => mb_strcut(implode(', ', $recipients), 0, 255, 'UTF-8'), ':subject' => mb_strcut($subject, 0, 500, 'UTF-8'), ':body' => $body, ':sent_at' => $now, ':created_at' => $now]);
                 $this->updateSendAttempt($organizationId, $mailboxId, $idempotencyHash, 'sent', $messagePublicId, $messageId);
                 $this->db->commit();
             } catch (Throwable $e) {
@@ -1581,20 +1622,25 @@ final class CorporateMailService
         }
         $publicId = 'iin_' . bin2hex(random_bytes(10));
         $now = gmdate('Y-m-d H:i:s');
-        $title = 'Email: ' . trim($subject);
-        $description = "Входящее письмо из корпоративной почты.\nОтправитель: {$sender}\nMessage-ID: {$messageId}\n\n{$body}";
+        $title = mb_substr('Email: ' . trim($this->sanitizeUtf8($subject)), 0, 255, 'UTF-8');
+        $description = mb_strcut(
+            "Входящее письмо из корпоративной почты.\nОтправитель: {$sender}\nMessage-ID: {$messageId}\n\n" . $this->sanitizeUtf8($body),
+            0,
+            60000,
+            'UTF-8'
+        );
         if ($hasOrganization) {
             $stmt = $this->db->prepare(
                 "INSERT INTO intake_items (public_id, title, description, status, source_type, source_ref, external_source, external_id, creator_user_id, organization_id, created_at, updated_at)
                  VALUES (:public_id, :title, :description, 'pending', 'email', 'corporate-mail', 'corporate_mail', :external_id, 1, :organization_id, :created_at, :updated_at)"
             );
-            $stmt->execute([':public_id' => $publicId, ':title' => $title, ':description' => substr($description, 0, 1000000), ':external_id' => $messageId, ':organization_id' => $organizationId, ':created_at' => $now, ':updated_at' => $now]);
+            $stmt->execute([':public_id' => $publicId, ':title' => $title, ':description' => $description, ':external_id' => $messageId, ':organization_id' => $organizationId, ':created_at' => $now, ':updated_at' => $now]);
         } else {
             $stmt = $this->db->prepare(
                 "INSERT INTO intake_items (public_id, title, description, status, source_type, source_ref, external_source, external_id, creator_user_id, created_at, updated_at)
                  VALUES (:public_id, :title, :description, 'pending', 'email', 'corporate-mail', 'corporate_mail', :external_id, 1, :created_at, :updated_at)"
             );
-            $stmt->execute([':public_id' => $publicId, ':title' => $title, ':description' => substr($description, 0, 1000000), ':external_id' => $messageId, ':created_at' => $now, ':updated_at' => $now]);
+            $stmt->execute([':public_id' => $publicId, ':title' => $title, ':description' => $description, ':external_id' => $messageId, ':created_at' => $now, ':updated_at' => $now]);
         }
         return $publicId;
     }

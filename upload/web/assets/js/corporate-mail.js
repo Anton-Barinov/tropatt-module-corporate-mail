@@ -470,6 +470,10 @@
         showAlert(res.message || 'Синхронизация завершена успешно', Number(res.failed_count || 0) > 0 ? 'warning' : 'success');
         loadMailboxes();
         loadStatus();
+        const fPanel = document.getElementById('cmailFailuresPanel');
+        if (fPanel && !fPanel.hidden && fPanel.dataset.mailbox === pubId) {
+          loadSyncFailures(pubId);
+        }
       })
       .catch(err => {
         showAlert('Ошибка синхронизации: ' + err.message, 'danger');
@@ -496,7 +500,12 @@
           btn.disabled = true;
           apiRequest(`${MODULE_ROUTE}/mailboxes/${encodeURIComponent(pubId)}/sync-failures/retry`, { method: 'POST', body: { uid: Number(btn.dataset.uid), uidvalidity: Number(btn.dataset.validity) } })
             .then(result => { showAlert(result.message || 'UID обработан.', 'success'); loadSyncFailures(pubId); loadMailboxes(); })
-            .catch(err => showAlert(err.message || 'Повтор UID не выполнен.', 'danger'))
+            .catch(err => {
+              const detail = (err && err.data && err.data.message) || (err && err.errors && err.errors.message) || err.message || 'Повтор UID не выполнен.';
+              showAlert(detail, 'danger');
+              loadSyncFailures(pubId);
+              loadMailboxes();
+            })
             .finally(() => { btn.disabled = false; });
         }));
       })
