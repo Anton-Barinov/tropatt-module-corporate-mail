@@ -688,9 +688,8 @@ final class CorporateMailService
             $uids=array_slice($all,0,max(1,min(self::MAX_IMAP_MESSAGES_PER_BATCH,$limit))); $msgs=[]; $fails=[]; $max=$cursorUid; $bytes=0;
             foreach ($uids as $i=>$uid) {
                 try {
-                    $resp=$this->imapCommand($session['imap'],'UID FETCH '.$uid.' (UID BODY.PEEK[]<0.250000>)',self::MAX_IMAP_MESSAGE_BYTES,$deadline);
+                    $resp=$this->imapFetchRawMessage($session['imap'],$uid,$session['uidvalidity'],self::MAX_IMAP_MESSAGE_BYTES,$deadline);
                     $bytes+=strlen($resp); if ($bytes>self::MAX_IMAP_BATCH_BYTES) throw new RuntimeException('IMAP batch exceeds size limit.');
-                    $this->assertFetchedUidMatches($resp, $uid);
                     $msgs[]=$this->parseImapMessage($resp,$uid,$mailboxEmail,(string)$imap['host'],$session['uidvalidity']); $max=$uid;
                 } catch (Throwable $e) {
                     $fails[]=['uid'=>$uid,'code'=>$this->imapFailureCode($e)]; $max=$uid;
@@ -794,24 +793,21 @@ final class CorporateMailService
     {
         $deadline=hrtime(true)/1e9+20.0; $session=$this->openImapSession($imap,$deadline);
         if ($session['uidvalidity']!==$validity) throw new RuntimeException('UIDVALIDITY changed; run sync first.');
-        $resp=$this->imapCommand($session['imap'],'UID FETCH '.$uid.' (UID BODY.PEEK[]<0.250000>)',self::MAX_IMAP_MESSAGE_BYTES,$deadline);
-        $this->assertFetchedUidMatches($resp, $uid);
+        $resp=$this->imapFetchRawMessage($session['imap'],$uid,$session['uidvalidity'],self::MAX_IMAP_MESSAGE_BYTES,$deadline);
         return $this->parseImapMessage($resp,$uid,$email,(string)$imap['host'],$session['uidvalidity']);
     }
 
-    private function assertFetchedUidMatches(string $resp, int $uid): void
+    private function imapFetchRawMessage(array $imap, int $uid, int $uidValidity, int $maxResponseBytes = self::MAX_IMAP_MESSAGE_BYTES, ?float $deadline = null): string
     {
-        $firstLine = strtok($resp, "\r\n") ?: '';
-        if (preg_match('/\bUID\s+(\d+)\b/i', $firstLine, $m)) {
-            if ((int)$m[1] !== $uid) {
-                throw new RuntimeException('IMAP FETCH UID mismatch.');
-            }
-            return;
+        if ($deadline !== null && hrtime(true) / 1e9 >= $deadline) {
+            throw new RuntimeException('IMAP batch time budget reached; remaining UID work is available in a later batch.');
         }
-        if (preg_match('/^\*\s+\d+\s+FETCH\s*\(/i', $firstLine) && stripos($firstLine, 'BODY[') !== false) {
-            return;
-        }
-        throw new RuntimeException('IMAP FETCH UID mismatch.');
+        $imapPath = '/INBOX;UIDVALIDITY=' . $uidValidity . '/;UID=' . $uid . '/;PARTIAL=0.250000';
+        return $this->performMailCurl(
+            (string)$imap['host'], (int)$imap['port'], (string)$imap['encryption'], 'imap',
+            (string)$imap['username'], (string)$imap['password'], null, null,
+            $maxResponseBytes, $deadline, false, $imapPath
+        );
     }
 
     public static function isSafeHeaderValue(string $value): bool
@@ -877,7 +873,8 @@ final class CorporateMailService
         ?array $smtpTransfer,
         int $maxResponseBytes,
         ?float $deadline = null,
-        bool $probe = false
+        bool $probe = false,
+        ?string $imapPath = null
     ): string {
         $protocol = strtolower($protocol);
         $mode = strtolower($mode);
@@ -891,6 +888,9 @@ final class CorporateMailService
         $curlProtocols = array_map('strtolower', (array)(curl_version()['protocols'] ?? []));
         if (!in_array($protocol, $curlProtocols, true)) {
             throw new RuntimeException('This PHP cURL build does not include the required secure mail protocol.');
+        }
+        if ($imapPath !== null && preg_match('/^\/INBOX;UIDVALIDITY=[1-9][0-9]{0,12}\/;UID=[1-9][0-9]{0,9}\/;PARTIAL=0\.250000$/D', $imapPath) !== 1) {
+            throw new RuntimeException('IMAP path is not allowed.');
         }
         if ($command !== null && preg_match('/^(?:CAPABILITY|NOOP|STATUS INBOX \(UIDVALIDITY UIDNEXT\)|UID SEARCH UID [1-9][0-9]{0,9}:[1-9][0-9]{0,9}|UID FETCH [1-9][0-9]{0,9} \(UID BODY\.PEEK\[\]<0\.250000>\)|UID FETCH [1-9][0-9]{0,9} \(UID BODY\.PEEK\[HEADER\.FIELDS \(MESSAGE-ID SUBJECT FROM TO DATE IN-REPLY-TO\)\] BODY\.PEEK\[TEXT\]\))$/D', $command) !== 1) {
             throw new RuntimeException('IMAP command is not allowed.');
@@ -915,7 +915,10 @@ final class CorporateMailService
                 ? ($mode === 'ssl' ? 'imaps' : 'imap')
                 : ($mode === 'ssl' ? 'smtps' : 'smtp');
             $urlHost = str_contains($host, ':') ? '[' . $host . ']' : $host;
-            $url = $scheme . '://' . $urlHost . ':' . $port . ($protocol === 'imap' && !$probe ? '/INBOX' : '/');
+            $urlPath = $protocol === 'imap'
+                ? ($imapPath !== null ? $imapPath : ($probe ? '/' : '/INBOX'))
+                : '/';
+            $url = $scheme . '://' . $urlHost . ':' . $port . $urlPath;
             $handle = curl_init($url);
             if ($handle === false) {
                 throw new RuntimeException('Could not initialize secure mail transport.');
@@ -1038,21 +1041,26 @@ final class CorporateMailService
         $header = '';
         $body = '';
 
-        if (preg_match('/BODY\[\](?:<\d+>)?\s*\{\d+\}\r?\n(.*)\z/is', $response, $match)) {
+        if (preg_match('/BODY\[\](?:<\d+>)?\s*\{\d+\+?\}\r?\n(.*)\z/is', $response, $match)) {
             $rawMessage = $match[1];
             $rawMessage = preg_replace('/\)\r?\n(?:A\d{3}\s+OK[^\r\n]*\r?\n?)?\z/i', '', $rawMessage) ?? $rawMessage;
             $parts = preg_split('/\r?\n\r?\n/', $rawMessage, 2);
             $header = trim((string)($parts[0] ?? ''));
             $body = (string)($parts[1] ?? '');
-        } else {
-            if (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]\s*\{\d+\}\r?\n(.*?)(?:\r?\n\s*|\s+)BODY\[TEXT\]/is', $response, $match)) {
+        } elseif (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]/i', $response)) {
+            if (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]\s*\{\d+\+?\}\r?\n(.*?)(?:\r?\n\s*|\s+)BODY\[TEXT\]/is', $response, $match)) {
                 $header = trim($match[1]);
-            } elseif (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]\s*\{\d+\}\r?\n(.*)\z/is', $response, $match)) {
+            } elseif (preg_match('/BODY\[HEADER\.FIELDS[^\]]*\]\s*\{\d+\+?\}\r?\n(.*)\z/is', $response, $match)) {
                 $header = trim($match[1]);
             }
-            if (preg_match('/BODY\[TEXT\]\s*\{\d+\}\r?\n(.*?)(?:\r?\n)?(?:\)\r?\n|\*\s+\d+\s+FETCH|A\d{3}\s+OK|\z)/is', $response, $match)) {
+            if (preg_match('/BODY\[TEXT\]\s*\{\d+\+?\}\r?\n(.*?)(?:\r?\n)?(?:\)\r?\n|\*\s+\d+\s+FETCH|A\d{3}\s+OK|\z)/is', $response, $match)) {
                 $body = trim($match[1]);
             }
+        } elseif (trim($response) !== '' && !preg_match('/^\*\s+\d+\s+FETCH\b/i', ltrim($response))) {
+            // Native libcurl RFC 5092 IMAP FETCH returns the raw RFC 5322 message directly.
+            $parts = preg_split('/\r?\n\r?\n/', ltrim($response, "\r\n"), 2);
+            $header = trim((string)($parts[0] ?? ''));
+            $body = (string)($parts[1] ?? '');
         }
 
         if ($header === '') {
