@@ -52,9 +52,12 @@
   color: inherit;
   background: transparent;
   border: 0;
+  border-left: 3px solid transparent;
   border-bottom: 1px solid var(--crm-border, #e2e8f0);
+  cursor: pointer;
 }
-.cmail-thread-item:hover, .cmail-thread-item.active { background: var(--crm-surface-variant, #f8fafc); }
+.cmail-thread-item:hover { background: var(--crm-surface-variant, #f8fafc); }
+.cmail-thread-item.active { background: var(--crm-surface-variant, #f1f5f9); border-left-color: var(--crm-primary, #3b82f6); }
 .cmail-thread-subject, .cmail-thread-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmail-thread-subject { font-weight: 600; }
 .cmail-thread-meta { margin-top: 0.2rem; color: var(--crm-text-muted, #64748b); font-size: 0.78rem; }

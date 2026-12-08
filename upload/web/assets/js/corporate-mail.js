@@ -9,6 +9,7 @@
   let activeMailbox = null;
   let activeMailboxEmail = '';
   let activeThread = '';
+  let loadedThreads = [];
   let activeMessages = [];
   let activeSendKey = '';
   const pendingStorageKey = 'tropatt.corporate-mail.pending-send.v1';
@@ -251,7 +252,7 @@
                   <button type="button" class="btn crm-btn-secondary cmail-btn-sync" data-id="${esc(m.public_id)}" title="Синхронизировать следующую ограниченную партию" aria-label="Синхронизировать следующую партию">
                     <i class="fa-solid fa-rotate" aria-hidden="true"></i>
                   </button>
-                  <button type="button" class="btn crm-btn-secondary cmail-btn-failures" data-id="${esc(m.public_id)}" title="Показать проблемные письма (${esc(m.sync_failure_count || 0)})" aria-label="Показать проблемные письма">UID ${esc(m.sync_failure_count || 0)}</button>
+                  <button type="button" class="btn ${Number(m.sync_failure_count || 0) > 0 ? 'crm-btn-danger-soft' : 'crm-btn-secondary'} cmail-btn-failures" data-id="${esc(m.public_id)}" title="Показать проблемные письма (${esc(m.sync_failure_count || 0)})" aria-label="Показать проблемные письма">Ошибки: ${esc(m.sync_failure_count || 0)}</button>
                   <button type="button" class="btn crm-btn-secondary cmail-btn-edit" data-id="${esc(m.public_id)}" title="Редактировать">
                     <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>
                   </button>
@@ -318,69 +319,101 @@
     apiRequest(`${MODULE_ROUTE}/mailboxes/${encodeURIComponent(activeMailbox)}/threads?limit=100`)
       .then(data => {
         const threads = Array.isArray(data.items) ? data.items : [];
+        loadedThreads = threads;
         if (!threads.length) {
           list.innerHTML = '<p class="text-muted p-3 mb-0">В этом ящике пока нет писем. Выполните синхронизацию.</p>';
           return;
         }
-        list.innerHTML = threads.map(thread => `
-          <button type="button" class="cmail-thread-item${thread.thread_id === activeThread ? ' active' : ''}" data-thread="${esc(thread.thread_id)}">
+        list.innerHTML = threads.map((thread, idx) => `
+          <button type="button" class="cmail-thread-item${thread.thread_id === activeThread ? ' active' : ''}" data-thread-idx="${idx}" data-thread="${esc(thread.thread_id)}">
             <span class="cmail-thread-subject">${esc(thread.subject || '(без темы)')}</span>
             <span class="cmail-thread-meta">${esc(thread.sender_name || thread.sender_email)} · ${esc(thread.sent_at)} · ${esc(thread.message_count)} пис.</span>
           </button>`).join('');
-        list.querySelectorAll('.cmail-thread-item').forEach(button => button.addEventListener('click', () => openThread(button.getAttribute('data-thread'))));
       })
       .catch(error => { list.innerHTML = `<p class="text-danger p-3 mb-0">Не удалось загрузить переписки: ${esc(error.message)}</p>`; });
   };
 
   const openThread = (threadId) => {
-    if (!threadId || !activeMailbox) return;
+    const list = document.getElementById('cmailMessageList');
+    if (!threadId || !activeMailbox) {
+      if (list) list.innerHTML = '<p class="text-danger p-3 mb-0">Не удалось определить идентификатор переписки.</p>';
+      return;
+    }
     activeThread = threadId;
+    document.querySelectorAll('#cmailThreadList .cmail-thread-item').forEach(btn => {
+      const idx = Number(btn.getAttribute('data-thread-idx'));
+      const itemThreadId = Number.isInteger(idx) && loadedThreads[idx] ? loadedThreads[idx].thread_id : btn.getAttribute('data-thread');
+      btn.classList.toggle('active', itemThreadId === activeThread);
+    });
     const pendingSend = pendingSends.get(`${activeMailbox}:${activeThread}`) || null;
     activeSendKey = pendingSend?.idempotency_key || '';
-    const list = document.getElementById('cmailMessageList');
     const replyForm = document.getElementById('cmailReplyForm');
+    const elReplySubject = document.getElementById('cmailReplySubject');
+    const elReplyBody = document.getElementById('cmailReplyBody');
+    const elReplySend = document.getElementById('cmailReplySend');
+    const elReplyCheck = document.getElementById('cmailReplyCheckStatus');
     if (replyForm) replyForm.hidden = true;
-    document.getElementById('cmailReplySubject').disabled = !!activeSendKey;
-    document.getElementById('cmailReplyBody').disabled = !!activeSendKey;
-    document.getElementById('cmailReplySend').disabled = !!activeSendKey;
-    document.getElementById('cmailReplyCheckStatus').hidden = !activeSendKey;
+    if (elReplySubject) elReplySubject.disabled = !!activeSendKey;
+    if (elReplyBody) elReplyBody.disabled = !!activeSendKey;
+    if (elReplySend) elReplySend.disabled = !!activeSendKey;
+    if (elReplyCheck) elReplyCheck.hidden = !activeSendKey;
     if (list) list.innerHTML = '<p class="text-muted p-3 mb-0">Загружаем письма…</p>';
     apiRequest(`${MODULE_ROUTE}/mailboxes/${encodeURIComponent(activeMailbox)}/messages?thread_id=${encodeURIComponent(threadId)}&limit=100`)
       .then(data => {
         activeMessages = Array.isArray(data.items) ? data.items : [];
         if (!activeMessages.length) {
-          list.innerHTML = '<p class="text-muted p-3 mb-0">Переписка не найдена или больше недоступна.</p>';
+          if (list) list.innerHTML = '<p class="text-muted p-3 mb-0">Переписка не найдена или больше недоступна.</p>';
           return;
         }
-        list.innerHTML = activeMessages.map(message => `
-          <article class="cmail-message ${message.direction === 'outbound' ? 'outbound' : 'inbound'}">
-            <header><strong>${esc(message.sender_name || message.sender_email)}</strong><span>${esc(message.sent_at)}</span></header>
-            <div class="small text-muted">Кому: ${esc(message.recipient_email)}</div>
-            <h3>${esc(message.subject || '(без темы)')}</h3>
-            <pre>${esc(message.body_text || '')}</pre>
-          </article>`).join('');
+        if (list) {
+          list.innerHTML = activeMessages.map(message => `
+            <article class="cmail-message ${message.direction === 'outbound' ? 'outbound' : 'inbound'}">
+              <header><strong>${esc(message.sender_name || message.sender_email)}</strong><span>${esc(message.sent_at)}</span></header>
+              <div class="small text-muted">Кому: ${esc(message.recipient_email)}</div>
+              <h3>${esc(message.subject || '(без темы)')}</h3>
+              <pre>${esc(message.body_text || '')}</pre>
+            </article>`).join('');
+        }
         const latest = activeMessages[activeMessages.length - 1];
         const candidates = String(latest.direction === 'inbound' ? latest.sender_email : latest.recipient_email || '').split(/[,;\s]+/).filter(Boolean);
         const recipient = candidates.find(email => email.toLowerCase() !== activeMailboxEmail.toLowerCase()) || '';
         const subject = String(latest.subject || '').trim();
-        document.getElementById('cmailReplyRecipient').textContent = pendingSend ? 'Для этой переписки сохранён незавершённый запрос. Проверьте статус перед повтором.' : (recipient ? `Ответ будет отправлен: ${recipient}` : 'Не удалось определить адрес для ответа.');
-        document.getElementById('cmailReplySubject').value = pendingSend?.subject || (/^re\s*:/i.test(subject) ? subject : `Re: ${subject}`.trim());
-        document.getElementById('cmailReplyBody').value = pendingSend?.body || '';
-        if (pendingSend?.persisted) document.getElementById('cmailReplyBody').placeholder = 'После подтверждённого статуса «не отправлено» введите исходный текст без изменений.';
-        else document.getElementById('cmailReplyBody').placeholder = 'Введите текст ответа…';
-        document.getElementById('cmailReplySubject').disabled = !!pendingSend;
-        document.getElementById('cmailReplyBody').disabled = !!pendingSend;
-        document.getElementById('cmailReplyForm').dataset.recipient = recipient;
-        document.getElementById('cmailReplyForm').dataset.replyTo = latest.message_id_header || '';
-        if (pendingSend?.persisted) document.getElementById('cmailReplySubject').disabled = true;
-        document.getElementById('cmailReplyForm').hidden = !recipient || !latest.message_id_header;
-        document.getElementById('cmailReplySend').disabled = !!pendingSend || !recipient || !latest.message_id_header;
-        document.getElementById('cmailReplyStatus').textContent = pendingSend ? 'Для этой переписки есть незавершённая отправка. Сначала проверьте её статус.' : '';
-        document.getElementById('cmailReplyCheckStatus').hidden = !pendingSend;
+        const elRecipient = document.getElementById('cmailReplyRecipient');
+        const elStatus = document.getElementById('cmailReplyStatus');
+        if (elRecipient) elRecipient.textContent = pendingSend ? 'Для этой переписки сохранён незавершённый запрос. Проверьте статус перед повтором.' : (recipient ? `Ответ будет отправлен: ${recipient}` : 'Не удалось определить адрес для ответа.');
+        if (elReplySubject) {
+          elReplySubject.value = pendingSend?.subject || (/^re\s*:/i.test(subject) ? subject : `Re: ${subject}`.trim());
+          elReplySubject.disabled = !!pendingSend || !!pendingSend?.persisted;
+        }
+        if (elReplyBody) {
+          elReplyBody.value = pendingSend?.body || '';
+          elReplyBody.placeholder = pendingSend?.persisted
+            ? 'После подтверждённого статуса «не отправлено» введите исходный текст без изменений.'
+            : 'Введите текст ответа…';
+          elReplyBody.disabled = !!pendingSend;
+        }
+        if (replyForm) {
+          replyForm.dataset.recipient = recipient;
+          replyForm.dataset.replyTo = latest.message_id_header || '';
+          replyForm.hidden = !recipient || !latest.message_id_header;
+        }
+        if (elReplySend) elReplySend.disabled = !!pendingSend || !recipient || !latest.message_id_header;
+        if (elStatus) elStatus.textContent = pendingSend ? 'Для этой переписки есть незавершённая отправка. Сначала проверьте её статус.' : '';
+        if (elReplyCheck) elReplyCheck.hidden = !pendingSend;
         list?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       })
-      .catch(error => { list.innerHTML = `<p class="text-danger p-3 mb-0">Не удалось загрузить переписку: ${esc(error.message)}</p>`; });
+      .catch(error => { if (list) list.innerHTML = `<p class="text-danger p-3 mb-0">Не удалось загрузить переписку: ${esc(error.message)}</p>`; });
   };
+
+  document.getElementById('cmailThreadList')?.addEventListener('click', (event) => {
+    const button = event.target.closest('.cmail-thread-item');
+    if (!button) return;
+    const idx = Number(button.getAttribute('data-thread-idx'));
+    const threadId = (Number.isInteger(idx) && loadedThreads[idx] && loadedThreads[idx].thread_id)
+      ? loadedThreads[idx].thread_id
+      : button.getAttribute('data-thread');
+    openThread(threadId);
+  });
 
   const openAddModal = () => {
     document.getElementById('cmailModalLabel').textContent = 'Добавить корпоративный ящик';
@@ -473,6 +506,10 @@
         const fPanel = document.getElementById('cmailFailuresPanel');
         if (fPanel && !fPanel.hidden && fPanel.dataset.mailbox === pubId) {
           loadSyncFailures(pubId);
+        }
+        const iPanel = document.getElementById('cmailInboxPanel');
+        if (iPanel && !iPanel.hidden && activeMailbox === pubId) {
+          loadThreads();
         }
       })
       .catch(err => {
