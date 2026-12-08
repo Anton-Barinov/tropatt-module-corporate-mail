@@ -249,8 +249,11 @@
                     <i class="fa-solid fa-plug" aria-hidden="true"></i>
                   </button>
                   <button type="button" class="btn crm-btn-secondary cmail-btn-inbox" data-id="${esc(m.public_id)}" data-email="${esc(m.email_address)}" data-name="${esc(m.display_name || m.email_address)}" title="Открыть переписки" aria-label="Открыть переписки ящика ${esc(m.display_name || m.email_address)}">Входящие</button>
-                  <button type="button" class="btn crm-btn-secondary cmail-btn-sync" data-id="${esc(m.public_id)}" title="Синхронизировать следующую ограниченную партию" aria-label="Синхронизировать следующую партию">
+                  <button type="button" class="btn crm-btn-secondary cmail-btn-sync" data-id="${esc(m.public_id)}" title="Синхронизировать следующую партию (до 20 писем)" aria-label="Синхронизировать следующую партию">
                     <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+                  </button>
+                  <button type="button" class="btn crm-btn-secondary cmail-btn-skip-archive" data-id="${esc(m.public_id)}" title="Пропустить старый архив и перейти к последним 20 письмам" aria-label="К свежим письмам">
+                    <i class="fa-solid fa-forward-fast" aria-hidden="true"></i>
                   </button>
                   <button type="button" class="btn ${Number(m.sync_failure_count || 0) > 0 ? 'crm-btn-danger-soft' : 'crm-btn-secondary'} cmail-btn-failures" data-id="${esc(m.public_id)}" title="Показать проблемные письма (${esc(m.sync_failure_count || 0)})" aria-label="Показать проблемные письма">Ошибки: ${esc(m.sync_failure_count || 0)}</button>
                   <button type="button" class="btn crm-btn-secondary cmail-btn-edit" data-id="${esc(m.public_id)}" title="Редактировать">
@@ -274,6 +277,9 @@
         });
         tbody.querySelectorAll('.cmail-btn-sync').forEach(btn => {
           btn.addEventListener('click', () => syncMailbox(btn.getAttribute('data-id'), btn));
+        });
+        tbody.querySelectorAll('.cmail-btn-skip-archive').forEach(btn => {
+          btn.addEventListener('click', () => skipArchive(btn.getAttribute('data-id'), btn));
         });
         tbody.querySelectorAll('.cmail-btn-failures').forEach(btn => {
           btn.addEventListener('click', () => loadSyncFailures(btn.getAttribute('data-id')));
@@ -518,6 +524,37 @@
       })
       .catch(err => {
         showAlert('Ошибка синхронизации: ' + err.message, 'danger');
+      })
+      .finally(() => {
+        btn.disabled = false;
+        btn.innerHTML = origHtml;
+      });
+  };
+
+  const skipArchive = (pubId, btn) => {
+    if (!confirm('Пропустить старый архив и перейти к последним 20 письмам (далее будут загружаться только новые)?')) {
+      return;
+    }
+    const origHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>';
+
+    apiRequest(`${MODULE_ROUTE}/mailboxes/${encodeURIComponent(pubId)}/skip-archive`, { method: 'POST', body: { keep_recent: 20 } })
+      .then(res => {
+        showAlert(res.message || 'Архив пропущен. Загружаем свежие письма…', 'info');
+        return apiRequest(`${MODULE_ROUTE}/mailboxes/${encodeURIComponent(pubId)}/sync`, { method: 'POST' });
+      })
+      .then(syncRes => {
+        showAlert(syncRes.message || 'Свежие письма загружены.', Number(syncRes.failed_count || 0) > 0 ? 'warning' : 'success');
+        loadMailboxes();
+        loadStatus();
+        const iPanel = document.getElementById('cmailInboxPanel');
+        if (iPanel && !iPanel.hidden && activeMailbox === pubId) {
+          loadThreads();
+        }
+      })
+      .catch(err => {
+        showAlert('Не удалось пропустить архив: ' + err.message, 'danger');
       })
       .finally(() => {
         btn.disabled = false;

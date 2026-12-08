@@ -299,6 +299,32 @@ final class CorporateMailApiController extends BaseController
         }
     }
 
+    /**
+     * Skip old archive emails and jump cursor to the most recent messages.
+     *
+     * @param array<string, mixed> $params
+     */
+    public function skipArchive(array $params = []): JsonResponse
+    {
+        if (!$this->user()) {
+            return $this->error('UNAUTHORIZED', 'Unauthorized', 401);
+        }
+        $publicId = (string)($params['public_id'] ?? $this->request()->input('public_id', ''));
+        if ($publicId === '') {
+            return $this->error('INVALID_PARAM', 'Public ID is required', 400);
+        }
+        $keepRecent = (int)$this->request()->input('keep_recent', 20);
+        try {
+            $res = $this->getService()->skipArchive($this->getOrganizationId(), $publicId, $keepRecent);
+            if (empty($res['ok'])) {
+                return $this->error('SKIP_ARCHIVE_FAILED', (string)($res['message'] ?? 'Не удалось пропустить архив.'), 502, $res);
+            }
+            return $this->success('ARCHIVE_SKIPPED', $res['message'], $res);
+        } catch (Throwable $e) {
+            return $this->error('SKIP_ARCHIVE_ERROR', 'Не удалось пропустить архив. Проверьте настройки ящика.', 502);
+        }
+    }
+
     /** List failed IMAP UIDs for a mailbox in the active workspace. */
     public function listSyncFailures(array $params = []): JsonResponse
     {

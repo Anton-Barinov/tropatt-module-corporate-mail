@@ -16,7 +16,7 @@ final class CorporateMailService
 {
     private const MAX_IMAP_MESSAGE_BYTES = 262144;
     private const MAX_IMAP_BATCH_BYTES = 1310720;
-    private const MAX_IMAP_MESSAGES_PER_BATCH = 5;
+    private const MAX_IMAP_MESSAGES_PER_BATCH = 20;
     private const MAX_IMAP_UID_WINDOW = 1000;
     private const SYNC_LEASE_SECONDS = 60;
     private const MAX_MAIL_DNS_ADDRESSES = 8;
@@ -691,8 +691,14 @@ final class CorporateMailService
             $all = self::parseImapSearchResponse($search, $cursorUid + 1, $end);
             $uids=array_slice($all,0,max(1,min(self::MAX_IMAP_MESSAGES_PER_BATCH,$limit))); $msgs=[]; $fails=[]; $max=$cursorUid; $bytes=0;
             foreach ($uids as $i=>$uid) {
+                if ($msgs !== [] && hrtime(true) / 1e9 >= $deadline - 2.0) {
+                    break;
+                }
                 try {
                     $resp=$this->imapFetchRawMessage($session['imap'],$uid,$session['uidvalidity'],self::MAX_IMAP_MESSAGE_BYTES,$deadline);
+                    if ($msgs !== [] && ($bytes + strlen($resp)) > self::MAX_IMAP_BATCH_BYTES) {
+                        break;
+                    }
                     $bytes+=strlen($resp); if ($bytes>self::MAX_IMAP_BATCH_BYTES) throw new RuntimeException('IMAP batch exceeds size limit.');
                     $msgs[]=$this->parseImapMessage($resp,$uid,$mailboxEmail,(string)$imap['host'],$session['uidvalidity']); $max=$uid;
                 } catch (Throwable $e) {
@@ -723,6 +729,77 @@ final class CorporateMailService
         if (count($uids) !== count(array_unique($uids))) throw new RuntimeException('IMAP SEARCH returned duplicate UIDs; cursor was not advanced.');
         sort($uids, SORT_NUMERIC);
         return $uids;
+    }
+
+    /**
+     * Advance mailbox cursor to the tail of INBOX so old archive emails are skipped.
+     *
+     * @return array{ok: bool, cursor_uid: int, uidnext: int, keep_recent: int, message: string}
+     */
+    public function skipArchive(int $organizationId, string $publicId, int $keepRecent = 20): array
+    {
+        $keepRecent = max(0, min(100, $keepRecent));
+        $stmt = $this->db->prepare("SELECT id, public_id, email_address, auth_config_encrypted FROM crm_mail_mailboxes WHERE public_id = :pub AND organization_id = :org AND is_active = 1 LIMIT 1");
+        $stmt->execute([':pub' => $publicId, ':org' => $organizationId]);
+        $mailbox = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$mailbox) {
+            return ['ok' => false, 'cursor_uid' => 0, 'uidnext' => 0, 'keep_recent' => $keepRecent, 'message' => 'Почтовый ящик не найден или отключён.'];
+        }
+        $token = bin2hex(random_bytes(24));
+        $now = gmdate('Y-m-d H:i:s');
+        $claim = $this->db->prepare("UPDATE crm_mail_mailboxes SET sync_status = 'syncing', sync_lock_token = :token, sync_lock_until = :until, last_error = NULL, updated_at = :now WHERE id = :id AND organization_id = :org AND is_active = 1 AND (sync_lock_token IS NULL OR sync_lock_until IS NULL OR sync_lock_until < :now_lock)");
+        $claim->execute([':token' => $token, ':until' => gmdate('Y-m-d H:i:s', time() + self::SYNC_LEASE_SECONDS), ':now' => $now, ':now_lock' => $now, ':id' => (int)$mailbox['id'], ':org' => $organizationId]);
+        if ($claim->rowCount() !== 1) {
+            return ['ok' => false, 'cursor_uid' => 0, 'uidnext' => 0, 'keep_recent' => $keepRecent, 'message' => 'Синхронизация уже выполняется. Повторите позже.'];
+        }
+        try {
+            $config = $this->decryptConfig((string)$mailbox['auth_config_encrypted']);
+            $deadline = hrtime(true) / 1e9 + 15.0;
+            $session = $this->openImapSession((array)($config['imap'] ?? []), $deadline);
+            $validity = (int)$session['uidvalidity'];
+            $uidnext = (int)$session['uidnext'];
+            $high = max(0, $uidnext - 1);
+            $newCursor = $high;
+
+            if ($keepRecent > 0 && $high > 0) {
+                $windowStart = max(1, $high - 500);
+                try {
+                    $search = $this->imapCommand($session['imap'], 'UID SEARCH UID ' . $windowStart . ':' . $high, 65536, $deadline);
+                    $tailUids = self::parseImapSearchResponse($search, $windowStart, $high);
+                    if ($tailUids !== []) {
+                        $kept = array_slice($tailUids, -$keepRecent);
+                        $newCursor = max(0, (int)$kept[0] - 1);
+                    } else {
+                        $newCursor = max(0, $high - $keepRecent);
+                    }
+                } catch (Throwable) {
+                    $newCursor = max(0, $high - $keepRecent);
+                }
+            }
+
+            $this->db->beginTransaction();
+            $this->db->prepare('DELETE FROM crm_mail_sync_failures WHERE organization_id = :org AND mailbox_id = :mid AND (uidvalidity <> :val OR uid <= :cur)')
+                ->execute([':org' => $organizationId, ':mid' => (int)$mailbox['id'], ':val' => $validity, ':cur' => $newCursor]);
+            $updNow = gmdate('Y-m-d H:i:s');
+            $upd = $this->db->prepare("UPDATE crm_mail_mailboxes SET sync_cursor_uid = :cursor, sync_uidvalidity = :validity, sync_status = 'synced', last_error = NULL, sync_lock_token = NULL, sync_lock_until = NULL, updated_at = :now_upd WHERE id = :id AND organization_id = :org AND sync_lock_token = :token AND sync_lock_until >= :lease_now");
+            $upd->execute([':cursor' => $newCursor, ':validity' => $validity, ':now_upd' => $updNow, ':lease_now' => $updNow, ':id' => (int)$mailbox['id'], ':org' => $organizationId, ':token' => $token]);
+            if ($upd->rowCount() !== 1) {
+                throw new RuntimeException('IMAP lease expired; cursor was not updated.');
+            }
+            $this->db->commit();
+
+            $msg = $keepRecent > 0
+                ? sprintf('Архив пропущен (курсор UID %d). Готово к загрузке последних %d писем.', $newCursor, $keepRecent)
+                : sprintf('Архив пропущен (курсор UID %d). Будут загружаться только новые письма.', $newCursor);
+            return ['ok' => true, 'cursor_uid' => $newCursor, 'uidnext' => $uidnext, 'keep_recent' => $keepRecent, 'message' => $msg];
+        } catch (Throwable $e) {
+            if ($this->db->inTransaction()) $this->db->rollBack();
+            $safe = $this->safeProviderError($e->getMessage());
+            $errNow = gmdate('Y-m-d H:i:s');
+            $this->db->prepare("UPDATE crm_mail_mailboxes SET sync_status = 'error', last_error = :error, sync_lock_token = NULL, sync_lock_until = NULL, updated_at = :now WHERE id = :id AND organization_id = :org AND sync_lock_token = :token AND sync_lock_until >= :lease_now")
+                ->execute([':error' => $safe, ':now' => $errNow, ':lease_now' => $errNow, ':id' => (int)$mailbox['id'], ':org' => $organizationId, ':token' => $token]);
+            return ['ok' => false, 'cursor_uid' => 0, 'uidnext' => 0, 'keep_recent' => $keepRecent, 'message' => 'Не удалось пропустить архив: ' . $safe];
+        }
     }
 
     private function openImapSession(array $imap, ?float $deadline = null): array
